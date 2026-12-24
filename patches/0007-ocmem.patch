@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shubham Patil <theshubhamp@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:55:46 +0000
+Subject: [PATCH 07/20] soc: qcom: ocmem: Support the four MSM8994 regions
+
+Use the word stride of the power control registers and describe all four
+on-chip memory regions.
+---
+diff --git a/drivers/soc/qcom/ocmem.c b/drivers/soc/qcom/ocmem.c
+index 6857701..080fcd4 100644
+--- a/drivers/soc/qcom/ocmem.c
++++ b/drivers/soc/qcom/ocmem.c
+@@ -92,7 +92,7 @@ struct ocmem {
+ #define OCMEM_REG_GEN_STATUS			0x0000000c
+ 
+ #define OCMEM_REG_PSGSC_STATUS			0x00000038
+-#define OCMEM_REG_PSGSC_CTL(i0)			(0x0000003c + 0x1*(i0))
++#define OCMEM_REG_PSGSC_CTL(i0)			(0x0000003c + 4 * (i0))
+ 
+ #define OCMEM_PSGSC_CTL_MACRO0_MODE(val)	FIELD_PREP(0x00000007, (val))
+ #define OCMEM_PSGSC_CTL_MACRO1_MODE(val)	FIELD_PREP(0x00000070, (val))
+@@ -428,7 +428,13 @@ static const struct ocmem_config ocmem_8974_config = {
+ 	.macro_size = SZ_128K,
+ };
+ 
++static const struct ocmem_config ocmem_8994_config = {
++	.num_regions = 4,
++	.macro_size = SZ_128K,
++};
++
+ static const struct of_device_id ocmem_of_match[] = {
++	{ .compatible = "qcom,msm8994-ocmem", .data = &ocmem_8994_config },
+ 	{ .compatible = "qcom,msm8226-ocmem", .data = &ocmem_8226_config },
+ 	{ .compatible = "qcom,msm8974-ocmem", .data = &ocmem_8974_config },
+ 	{ }

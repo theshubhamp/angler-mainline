@@ -1,0 +1,204 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shubham Patil <theshubhamp@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:55:46 +0000
+Subject: [PATCH 12/20] interconnect: qcom: Add MSM8994 display paths
+
+Connect both MDP ports to external memory through the multimedia and
+memory interconnects. Use MMCC for the multimedia clock and RPM for the
+memory clock.
+
+Hardware reference: Google angler kernel, android-msm-angler-3.10-oreo-mr1.
+---
+diff --git a/drivers/interconnect/qcom/Kconfig b/drivers/interconnect/qcom/Kconfig
+index 7f3a977..65ba8f1 100644
+--- a/drivers/interconnect/qcom/Kconfig
++++ b/drivers/interconnect/qcom/Kconfig
+@@ -147,6 +147,19 @@ config INTERCONNECT_QCOM_MSM8976
+ 	  This is a driver for the Qualcomm Network-on-Chip on msm8976-based
+ 	  platforms.
+ 
++config INTERCONNECT_QCOM_MSM8994
++	tristate "Qualcomm MSM8994 interconnect driver"
++	depends on INTERCONNECT_QCOM
++	depends on QCOM_SMD_RPM
++	depends on ARM64 || COMPILE_TEST
++	select INTERCONNECT_QCOM_SMD_RPM
++	default ARCH_QCOM
++	help
++	  Enable bandwidth management for MSM8994 multimedia clients.
++	  The display controller requests bandwidth through both MDP
++	  ports and the BIMC bridge to external memory. Select M to
++	  build the qnoc-msm8994 module.
++
+ config INTERCONNECT_QCOM_MSM8996
+ 	tristate "Qualcomm MSM8996 interconnect driver"
+ 	depends on INTERCONNECT_QCOM
+diff --git a/drivers/interconnect/qcom/Makefile b/drivers/interconnect/qcom/Makefile
+index a71478a..a573fef 100644
+--- a/drivers/interconnect/qcom/Makefile
++++ b/drivers/interconnect/qcom/Makefile
+@@ -18,6 +18,7 @@ qnoc-msm8939-objs			:= msm8939.o
+ qnoc-msm8953-objs			:= msm8953.o
+ qnoc-msm8974-objs			:= msm8974.o
+ qnoc-msm8976-objs			:= msm8976.o
++qnoc-msm8994-objs			:= msm8994.o
+ qnoc-msm8996-objs			:= msm8996.o
+ qnoc-nord-objs				:= nord.o
+ icc-osm-l3-objs				:= osm-l3.o
+@@ -68,6 +69,7 @@ obj-$(CONFIG_INTERCONNECT_QCOM_MSM8939) += qnoc-msm8939.o
+ obj-$(CONFIG_INTERCONNECT_QCOM_MSM8953) += qnoc-msm8953.o
+ obj-$(CONFIG_INTERCONNECT_QCOM_MSM8974) += qnoc-msm8974.o
+ obj-$(CONFIG_INTERCONNECT_QCOM_MSM8976) += qnoc-msm8976.o
++obj-$(CONFIG_INTERCONNECT_QCOM_MSM8994) += qnoc-msm8994.o
+ obj-$(CONFIG_INTERCONNECT_QCOM_MSM8996) += qnoc-msm8996.o
+ obj-$(CONFIG_INTERCONNECT_QCOM_NORD) += qnoc-nord.o
+ obj-$(CONFIG_INTERCONNECT_QCOM_OSM_L3) += icc-osm-l3.o
+diff --git a/drivers/interconnect/qcom/msm8994.c b/drivers/interconnect/qcom/msm8994.c
+new file mode 100644
+index 0000000..180723c
+--- /dev/null
++++ b/drivers/interconnect/qcom/msm8994.c
+@@ -0,0 +1,123 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Qualcomm MSM8994 multimedia and memory interconnects. */
++
++#include <linux/module.h>
++#include <linux/of.h>
++#include <dt-bindings/interconnect/qcom,msm8994.h>
++
++#include "icc-rpm.h"
++
++enum {
++	MSM8994_MASTER_MDP_PORT0 = 1,
++	MSM8994_MASTER_MDP_PORT1,
++	MSM8994_SLAVE_MNOC_BIMC,
++	MSM8994_MASTER_MNOC_BIMC,
++	MSM8994_SLAVE_EBI_CH0,
++};
++
++/* The display ports share one MNOC-to-BIMC bridge. The firmware leaves
++ * their QoS ports in bypass mode. Bandwidth is managed by the MMCC AXI
++ * clock on MNOC and RPM memory clock and slave requests on BIMC.
++ */
++static const u16 mdp_links[] = { MSM8994_SLAVE_MNOC_BIMC };
++
++static struct qcom_icc_node mas_mdp_p0 = {
++	.name = "mas_mdp_p0",
++	.id = MSM8994_MASTER_MDP_PORT0,
++	.buswidth = 16,
++	.mas_rpm_id = -1,
++	.slv_rpm_id = -1,
++	.qos.ap_owned = true,
++	.links = mdp_links,
++	.num_links = ARRAY_SIZE(mdp_links),
++};
++
++static struct qcom_icc_node mas_mdp_p1 = {
++	.name = "mas_mdp_p1",
++	.id = MSM8994_MASTER_MDP_PORT1,
++	.buswidth = 16,
++	.mas_rpm_id = -1,
++	.slv_rpm_id = -1,
++	.qos.ap_owned = true,
++	.links = mdp_links,
++	.num_links = ARRAY_SIZE(mdp_links),
++};
++
++static const u16 slv_mnoc_bimc_links[] = { MSM8994_MASTER_MNOC_BIMC };
++
++static struct qcom_icc_node slv_mnoc_bimc = {
++	.name = "slv_mnoc_bimc",
++	.id = MSM8994_SLAVE_MNOC_BIMC,
++	.buswidth = 16,
++	.mas_rpm_id = -1,
++	.slv_rpm_id = -1,
++	.qos.ap_owned = true,
++	.links = slv_mnoc_bimc_links,
++	.num_links = ARRAY_SIZE(slv_mnoc_bimc_links),
++};
++
++static const u16 mas_mnoc_bimc_links[] = { MSM8994_SLAVE_EBI_CH0 };
++
++static struct qcom_icc_node mas_mnoc_bimc = {
++	.name = "mas_mnoc_bimc",
++	.id = MSM8994_MASTER_MNOC_BIMC,
++	.buswidth = 16,
++	.mas_rpm_id = -1,
++	.slv_rpm_id = -1,
++	.qos.ap_owned = true,
++	.links = mas_mnoc_bimc_links,
++	.num_links = ARRAY_SIZE(mas_mnoc_bimc_links),
++};
++
++static struct qcom_icc_node slv_ebi = {
++	.name = "slv_ebi",
++	.id = MSM8994_SLAVE_EBI_CH0,
++	.buswidth = 8,
++	.mas_rpm_id = -1,
++	.slv_rpm_id = 0,
++};
++
++static struct qcom_icc_node * const mnoc_nodes[] = {
++	[MASTER_MDP_PORT0] = &mas_mdp_p0,
++	[MASTER_MDP_PORT1] = &mas_mdp_p1,
++	[SLAVE_MNOC_BIMC] = &slv_mnoc_bimc,
++};
++
++static const struct qcom_icc_desc msm8994_mnoc = {
++	.type = QCOM_ICC_NOC,
++	.nodes = mnoc_nodes,
++	.num_nodes = ARRAY_SIZE(mnoc_nodes),
++};
++
++static struct qcom_icc_node * const bimc_nodes[] = {
++	[MASTER_MNOC_BIMC] = &mas_mnoc_bimc,
++	[SLAVE_EBI_CH0] = &slv_ebi,
++};
++
++static const struct qcom_icc_desc msm8994_bimc = {
++	.type = QCOM_ICC_BIMC,
++	.nodes = bimc_nodes,
++	.num_nodes = ARRAY_SIZE(bimc_nodes),
++	.bus_clk_desc = &bimc_clk,
++};
++
++static const struct of_device_id msm8994_noc_match[] = {
++	{ .compatible = "qcom,msm8994-bimc", .data = &msm8994_bimc },
++	{ .compatible = "qcom,msm8994-mnoc", .data = &msm8994_mnoc },
++	{}
++};
++MODULE_DEVICE_TABLE(of, msm8994_noc_match);
++
++static struct platform_driver msm8994_noc_driver = {
++	.probe = qnoc_probe,
++	.remove = qnoc_remove,
++	.driver = {
++		.name = "qnoc-msm8994",
++		.of_match_table = msm8994_noc_match,
++		.sync_state = icc_sync_state,
++	},
++};
++module_platform_driver(msm8994_noc_driver);
++
++MODULE_DESCRIPTION("Qualcomm MSM8994 interconnect driver");
++MODULE_LICENSE("GPL");
+diff --git a/include/dt-bindings/interconnect/qcom,msm8994.h b/include/dt-bindings/interconnect/qcom,msm8994.h
+new file mode 100644
+index 0000000..0be257f
+--- /dev/null
++++ b/include/dt-bindings/interconnect/qcom,msm8994.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause */
++#ifndef __DT_BINDINGS_INTERCONNECT_QCOM_MSM8994_H
++#define __DT_BINDINGS_INTERCONNECT_QCOM_MSM8994_H
++
++/* BIMC */
++#define MASTER_MNOC_BIMC	0
++#define SLAVE_EBI_CH0		1
++
++/* MNOC */
++#define MASTER_MDP_PORT0	0
++#define MASTER_MDP_PORT1	1
++#define SLAVE_MNOC_BIMC		2
++
++#endif

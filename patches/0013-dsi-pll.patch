@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shubham Patil <theshubhamp@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:55:46 +0000
+Subject: [PATCH 13/20] drm/msm/dsi: Implement PLL support for the 20 nm PHY
+
+Provide the byte and pixel clocks for the paired 20 nm DSI PHYs.
+
+Hardware reference: Google angler kernel, android-msm-angler-3.10-oreo-mr1.
+---
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_20nm.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_20nm.c
+index cee34b7..46bb11b 100644
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_20nm.c
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_20nm.c
+@@ -7,6 +7,212 @@
+ #include "dsi.xml.h"
+ #include "dsi_phy_20nm.xml.h"
+ 
++#define PLL20_SYS_CLK_CTRL 0x0000
++#define PLL20_PLL_VCOTAIL_EN 0x0004
++#define PLL20_CMN_MODE 0x0008
++#define PLL20_IE_TRIM 0x000C
++#define PLL20_IP_TRIM 0x0010
++#define PLL20_PLL_PHSEL_CONTROL 0x0018
++#define PLL20_IPTAT_TRIM_VCCA_TX_SEL 0x001C
++#define PLL20_PLL_IP_SETI 0x0024
++#define PLL20_BIAS_EN_CLKBUFLR_EN 0x0030
++#define PLL20_PLL_CP_SETI 0x0034
++#define PLL20_PLL_IP_SETP 0x0038
++#define PLL20_PLL_CP_SETP 0x003C
++#define PLL20_SYSCLK_EN_SEL_TXBAND 0x0048
++#define PLL20_RESETSM_CNTRL 0x004C
++#define PLL20_RESETSM_CNTRL2 0x0050
++#define PLL20_RESETSM_CNTRL3 0x0054
++#define PLL20_DIV_REF1 0x0060
++#define PLL20_DIV_REF2 0x0064
++#define PLL20_KVCO_COUNT1 0x0068
++#define PLL20_KVCO_CAL_CNTRL 0x0070
++#define PLL20_KVCO_CODE 0x0074
++#define PLL20_VREF_CFG3 0x0080
++#define PLL20_PLLLOCK_CMP1 0x0090
++#define PLL20_PLLLOCK_CMP2 0x0094
++#define PLL20_PLLLOCK_CMP3 0x0098
++#define PLL20_PLL_VCO_TUNE 0x00A8
++#define PLL20_DEC_START1 0x00AC
++#define PLL20_SSC_EN_CENTER 0x00B4
++#define PLL20_FAUX_EN 0x00FC
++#define PLL20_DIV_FRAC_START1 0x0100
++#define PLL20_DIV_FRAC_START2 0x0104
++#define PLL20_DIV_FRAC_START3 0x0108
++#define PLL20_DEC_START2 0x010C
++#define PLL20_PLL_RXTXEPCLK_EN 0x0110
++#define PLL20_PLL_CRCTRL 0x0114
++#define PLL20_LOW_POWER_RO_CONTROL 0x013C
++#define PLL20_POST_DIVIDER_CONTROL 0x0140
++#define PLL20_HR_OCLK2_DIVIDER 0x0144
++#define PLL20_HR_OCLK3_DIVIDER 0x0148
++#define PLL20_RESET_SM 0x0150
++#define PLL20_PLL_CNTRL 0x14
++#define PLL20_PLL_BKG_KVCO_CAL_EN 0x2c
++#define PLL20_PLLLOCK_CMP_EN 0x9c
++/*
++ * 20 nm DSI clock synthesis for bonded, four-lane RGB888 displays.
++ * Based on Qualcomm mdss-dsi-20nm-pll-util.c (android-msm-angler-3.10).
++ * Copyright (c) 2014-2015, The Linux Foundation. All rights reserved.
++ */
++#include <linux/iopoll.h>
++struct pll20 {
++	struct clk_hw hw;
++	struct msm_dsi_phy *phy;
++	unsigned long rate;
++};
++
++static void pll20_bias(void __iomem *b)
++{
++	writel(0x82, b + PLL20_PLL_VCOTAIL_EN);
++	writel(0x2a, b + PLL20_BIAS_EN_CLKBUFLR_EN);
++	writel(0x2b, b + PLL20_BIAS_EN_CLKBUFLR_EN);
++	writel(0x02, b + PLL20_RESETSM_CNTRL3);
++}
++
++static void pll20_stop(struct clk_hw *hw)
++{
++	struct pll20 *p = container_of(hw, struct pll20, hw);
++	void __iomem *b = p->phy->pll_base;
++
++	writel(0x00, b + PLL20_SYS_CLK_CTRL);
++	writel(0x01, b + PLL20_CMN_MODE);
++	writel(0x82, b + PLL20_PLL_VCOTAIL_EN);
++	writel(0x02, b + PLL20_BIAS_EN_CLKBUFLR_EN);
++	writel(0x06, b + PLL20_RESETSM_CNTRL3);
++	p->phy->pll_on = false;
++}
++
++static int pll20_start(struct clk_hw *hw)
++{
++	struct pll20 *p = container_of(hw, struct pll20, hw);
++	void __iomem *b = p->phy->pll_base;
++	unsigned long ref = clk_hw_get_rate(clk_hw_get_parent(hw));
++	u32 q, d, cmp, status;
++	int ret;
++
++	if (!ref || !p->rate)
++		return -EINVAL;
++	q = div_u64((u64)p->rate << 20, 2 * ref);
++	d = q >> 20;
++	/* 90-degree phase lock detector, 128 reference periods. */
++	cmp = div_u64((u64)q * 254, 10 << 20);
++	pll20_bias(b);
++	writel(0x40, b + PLL20_SYS_CLK_CTRL);
++	writel(0x0F, b + PLL20_IE_TRIM);
++	writel(0x0F, b + PLL20_IP_TRIM);
++	writel(0x08, b + PLL20_PLL_PHSEL_CONTROL);
++	writel(0x0E, b + PLL20_IPTAT_TRIM_VCCA_TX_SEL);
++	writel(0x08, b + PLL20_PLL_BKG_KVCO_CAL_EN);
++	writel(0x4A, b + PLL20_SYSCLK_EN_SEL_TXBAND);
++	writel(0x00, b + PLL20_DIV_REF1);
++	writel(0x01, b + PLL20_DIV_REF2);
++	writel(0x07, b + PLL20_PLL_CNTRL);
++	writel(0x1f, b + PLL20_KVCO_CAL_CNTRL);
++	writel(0x8A, b + PLL20_KVCO_COUNT1);
++	writel(0x10, b + PLL20_VREF_CFG3);
++	writel(0x00, b + PLL20_SSC_EN_CENTER);
++	writel(0x0C, b + PLL20_FAUX_EN);
++	writel(0x0a, b + PLL20_PLL_RXTXEPCLK_EN);
++	writel(0x0f, b + PLL20_LOW_POWER_RO_CONTROL);
++	writel(0x00, b + PLL20_CMN_MODE);
++	writel(0x03, b + PLL20_PLL_IP_SETI);
++	writel(0x3F, b + PLL20_PLL_CP_SETI);
++	writel(0x03, b + PLL20_PLL_IP_SETP);
++	writel(0x1F, b + PLL20_PLL_CP_SETP);
++	writel(0x77, b + PLL20_PLL_CRCTRL);
++	writel(0x80 | (q & 127), b + PLL20_DIV_FRAC_START1);
++	writel(0x80 | ((q >> 7) & 127), b + PLL20_DIV_FRAC_START2);
++	writel(0x40 | ((q >> 14) & 63), b + PLL20_DIV_FRAC_START3);
++	writel(0x80 | (d & 127), b + PLL20_DEC_START1);
++	writel(2 | (d >> 7), b + PLL20_DEC_START2);
++	writel(cmp & 255, b + PLL20_PLLLOCK_CMP1);
++	writel((cmp >> 8) & 255, b + PLL20_PLLLOCK_CMP2);
++	writel(cmp >> 16, b + PLL20_PLLLOCK_CMP3);
++	writel(0x0d, b + PLL20_PLLLOCK_CMP_EN);
++	/* Direct VCO path. Byte = VCO/8, pixel = VCO/6. */
++	writel(BIT(7) | 1, b + PLL20_POST_DIVIDER_CONTROL);
++	writel(3, b + PLL20_HR_OCLK2_DIVIDER);
++	writel(2, b + PLL20_HR_OCLK3_DIVIDER);
++	writel(0x00, b + PLL20_KVCO_CODE);
++	writel(0x00, b + PLL20_PLL_VCO_TUNE);
++	writel(0x24, b + PLL20_RESETSM_CNTRL);
++	writel(0x07, b + PLL20_RESETSM_CNTRL2);
++	writel(3, b + PLL20_PLL_VCOTAIL_EN);
++	writel(2, b + PLL20_RESETSM_CNTRL3);
++	udelay(10);
++	writel(3, b + PLL20_RESETSM_CNTRL3);
++	ret = readl_poll_timeout(b + PLL20_RESET_SM, status,
++				 (status & 0x60) == 0x60, 10, 20000);
++	if (ret) {
++		dev_err(&p->phy->pdev->dev, "DSI PLL lock failed: %#x\n", status);
++		pll20_stop(hw);
++		return ret;
++	}
++	p->phy->pll_on = true;
++	return 0;
++}
++
++static unsigned long pll20_rate(struct clk_hw *hw, unsigned long parent)
++{
++	return container_of(hw, struct pll20, hw)->rate;
++}
++
++static int pll20_determine(struct clk_hw *hw, struct clk_rate_request *req)
++{
++	req->rate = clamp(req->rate, 300000000UL, 1500000000UL);
++	return 0;
++}
++
++static int pll20_set(struct clk_hw *hw, unsigned long rate, unsigned long parent)
++{
++	container_of(hw, struct pll20, hw)->rate = rate;
++	return 0;
++}
++
++static const struct clk_ops pll20_ops = {
++	.prepare = pll20_start,
++	.unprepare = pll20_stop,
++	.determine_rate = pll20_determine,
++	.set_rate = pll20_set,
++	.recalc_rate = pll20_rate,
++};
++
++static int pll20_init(struct msm_dsi_phy *phy)
++{
++	struct device *dev = &phy->pdev->dev;
++	struct clk_hw **out = phy->provided_clocks->hws;
++	struct pll20 *p;
++	char name[40];
++	struct clk_init_data init = {
++		.name = name,
++		.ops = &pll20_ops,
++		.parent_data = &(const struct clk_parent_data){ .fw_name = "ref" },
++		.num_parents = 1,
++		.flags = CLK_SET_RATE_GATE,
++	};
++	int ret;
++
++	p = devm_kzalloc_obj(dev, *p);
++	if (!p)
++		return -ENOMEM;
++	p->phy = phy;
++	p->hw.init = &init;
++	snprintf(name, sizeof(name), "dsi%d_vco", phy->id);
++	ret = devm_clk_hw_register(dev, &p->hw);
++	if (ret)
++		return ret;
++	snprintf(name, sizeof(name), "dsi%d_byte", phy->id);
++	out[DSI_BYTE_PLL_CLK] = devm_clk_hw_register_fixed_factor_parent_hw(dev,
++					name, &p->hw, CLK_SET_RATE_PARENT, 1, 8);
++	if (IS_ERR(out[DSI_BYTE_PLL_CLK]))
++		return PTR_ERR(out[DSI_BYTE_PLL_CLK]);
++	snprintf(name, sizeof(name), "dsi%d_pixel", phy->id);
++	out[DSI_PIXEL_PLL_CLK] = devm_clk_hw_register_fixed_factor_parent_hw(dev,
++					name, &p->hw, CLK_SET_RATE_PARENT, 1, 6);
++	return PTR_ERR_OR_ZERO(out[DSI_PIXEL_PLL_CLK]);
++}
++
+ static void dsi_20nm_dphy_set_timing(struct msm_dsi_phy *phy,
+ 		struct msm_dsi_dphy_timing *timing)
+ {
+@@ -82,6 +288,8 @@ static int dsi_20nm_phy_enable(struct msm_dsi_phy *phy,
+ 	}
+ 
+ 	dsi_20nm_phy_regulator_ctrl(phy, true);
++	if (phy->usecase == MSM_DSI_PHY_SLAVE)
++		pll20_bias(phy->pll_base);
+ 
+ 	writel(0xff, base + REG_DSI_20nm_PHY_STRENGTH_0);
+ 
+@@ -138,10 +346,10 @@ const struct msm_dsi_phy_cfg dsi_phy_20nm_cfgs = {
+ 	.regulator_data = dsi_phy_20nm_regulators,
+ 	.num_regulators = ARRAY_SIZE(dsi_phy_20nm_regulators),
+ 	.ops = {
++		.pll_init = pll20_init,
+ 		.enable = dsi_20nm_phy_enable,
+ 		.disable = dsi_20nm_phy_disable,
+ 	},
+ 	.io_start = { 0xfd998500, 0xfd9a0500 },
+ 	.num_dsi_phy = 2,
+ };
+-

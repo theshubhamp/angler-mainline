@@ -1,0 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shubham Patil <theshubhamp@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:55:46 +0000
+Subject: [PATCH 08/20] clk: qcom: mmcc-msm8994: Drop the invalid GX clamp
+
+Avoid treating the register at offset zero as an isolation clamp when
+enabling the graphics domain.
+---
+diff --git a/drivers/clk/qcom/mmcc-msm8994.c b/drivers/clk/qcom/mmcc-msm8994.c
+index 0a27363..de291c4 100644
+--- a/drivers/clk/qcom/mmcc-msm8994.c
++++ b/drivers/clk/qcom/mmcc-msm8994.c
+@@ -2376,7 +2376,6 @@ static struct gdsc oxili_gx_gdsc = {
+ 	},
+ 	.pwrsts = PWRSTS_OFF_ON,
+ 	.parent = &oxili_cx_gdsc.pd,
+-	.flags = CLAMP_IO,
+ 	.supply = "VDD_GFX",
+ };
+ 

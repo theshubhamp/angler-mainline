@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shubham Patil <theshubhamp@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:55:46 +0000
+Subject: [PATCH 18/20] arm64: dts: qcom: angler: Enable PCIe Wi-Fi
+
+Wire the PCIe PHY, clocks, supplies and wake pins for the wireless
+controller.
+---
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts
+index 7122369..3cc98ec 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts
++++ b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts
+@@ -435,3 +435,88 @@
+ &pm8994_spmi_regulators {
+ 	status = "disabled";
+ };
++
++/ {
++	wifi_en: regulator-wifi {
++		compatible = "regulator-fixed";
++		regulator-name = "wlan-enable";
++		gpio = <&tlmm 113 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <150000>;
++	};
++};
++&tlmm {
++	wifi_clkreq: wifi-clkreq-state {
++		pins = "gpio36";
++		function = "pci_e1";
++		bias-pull-up;
++		drive-strength = <2>;
++	};
++	wifi_wake: wifi-wake-state {
++		pins = "gpio37";
++		function = "gpio";
++		input-enable;
++		bias-pull-up;
++		drive-strength = <2>;
++	};
++};
++
++&soc {
++	wifi_phy: phy@fc52e000 {
++		compatible = "qcom,msm8994-pcie-phy";
++		reg = <0xfc52e000 0x1000>;
++		#phy-cells = <0>;
++		clocks = <&gcc GCC_PCIE_1_PIPE_CLK>;
++		clock-names = "pipe";
++		resets = <&gcc PCIE_PHY_1_RESET>, <&gcc PCIE_1_PIPE_RESET>;
++		phy-supply = <&pm8994_l28>;
++	};
++	pcie1: pcie@fc528000 {
++		compatible = "qcom,pcie-msm8994";
++		power-domains = <&gcc PCIE_1_GDSC>;
++		qcom,scm-dev-id = <12>;
++		bus-range = <0 1>;
++		num-lanes = <1>;
++		max-link-speed = <2>;
++		reg = <0xfc528000 0x2000>, <0xf8800000 0xf1d>,
++			  <0xf8800f20 0xa8>, <0xf8801000 0x7f000>;
++		reg-names = "parf", "dbi", "elbi", "config";
++		#address-cells = <3>;
++		#size-cells = <2>;
++		ranges = <0x01000000 0 0 0xf8880000 0 0x80000>,
++				 <0x02000000 0 0xf8900000 0xf8900000 0 0x700000>;
++		device_type = "pci";
++		interrupts = <GIC_SPI 271 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "msi";
++		#interrupt-cells = <1>;
++		interrupt-map-mask = <0 0 0 7>;
++		interrupt-map = <0 0 0 1 &intc GIC_SPI 272 IRQ_TYPE_LEVEL_HIGH>,
++						<0 0 0 2 &intc GIC_SPI 273 IRQ_TYPE_LEVEL_HIGH>,
++						<0 0 0 3 &intc GIC_SPI 274 IRQ_TYPE_LEVEL_HIGH>,
++						<0 0 0 4 &intc GIC_SPI 275 IRQ_TYPE_LEVEL_HIGH>;
++		clocks = <&rpmcc RPM_SMD_LN_BB_CLK>, <&gcc GCC_PCIE_1_CFG_AHB_CLK>,
++				 <&gcc GCC_PCIE_1_MSTR_AXI_CLK>, <&gcc GCC_PCIE_1_SLV_AXI_CLK>,
++				 <&gcc GCC_PCIE_1_AUX_CLK>, <&gcc PCIE_1_PHY_LDO>;
++		clock-names = "ref", "cfg", "bus_master", "bus_slave", "aux", "ldo";
++		assigned-clocks = <&gcc GCC_PCIE_1_AUX_CLK>, <&gcc GCC_PCIE_1_PIPE_CLK>;
++		assigned-clock-rates = <1011000>, <125000000>;
++		phys = <&wifi_phy>;
++		phy-names = "pciephy";
++		pinctrl-names = "default";
++		pinctrl-0 = <&wifi_clkreq &wifi_wake>;
++		perst-gpios = <&tlmm 35 GPIO_ACTIVE_LOW>;
++		vdda-supply = <&pm8994_l12>;
++		vddpe-3v3-supply = <&wifi_en>;
++	};
++};
++/ {
++	pcie1_pipe: pcie1-pipe-clock {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <125000000>;
++	};
++};
++&gcc {
++	clocks = <&xo_board>, <&sleep_clk>, <&pcie1_pipe>;
++	clock-names = "xo", "sleep", "pcie1_pipe";
++};

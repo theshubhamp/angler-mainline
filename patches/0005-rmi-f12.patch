@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shubham Patil <theshubhamp@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:55:46 +0000
+Subject: [PATCH 05/20] Input: rmi4 - bound F12 reads to the object report
+
+Stop each interrupt read after Data1 and account for the register prefix
+when decoding contacts.
+---
+diff --git a/drivers/input/rmi4/rmi_f12.c b/drivers/input/rmi4/rmi_f12.c
+index 501c016..729a0ac 100644
+--- a/drivers/input/rmi4/rmi_f12.c
++++ b/drivers/input/rmi4/rmi_f12.c
+@@ -269,8 +269,15 @@ static irqreturn_t rmi_f12_attention(int irq, void *ctx)
+ 		drvdata->attn_data.data += valid_bytes;
+ 		drvdata->attn_data.size -= valid_bytes;
+ 	} else {
++		/*
++		 * Only Data1 is consumed below. Do not transfer trailing
++		 * registers (including potentially large sensor matrices)
++		 * on every interrupt. Keep the prefix for Data1's offset.
++		 */
++		if (f12->data1)
++			valid_bytes = f12->data1_offset + f12->data1->reg_size;
+ 		retval = rmi_read_block(rmi_dev, f12->data_addr,
+-					sensor->data_pkt, sensor->pkt_size);
++					sensor->data_pkt, valid_bytes);
+ 		if (retval < 0) {
+ 			dev_err(&fn->dev, "Failed to read object data. Code: %d.\n",
+ 				retval);
+@@ -278,9 +285,10 @@ static irqreturn_t rmi_f12_attention(int irq, void *ctx)
+ 		}
+ 	}
+ 
+-	if (f12->data1)
++	if (f12->data1 && valid_bytes > f12->data1_offset)
+ 		rmi_f12_process_objects(f12, &sensor->data_pkt[f12->data1_offset],
+-					valid_bytes);
++					min(f12->data1->reg_size,
++					    valid_bytes - f12->data1_offset));
+ 
+ 	input_mt_sync_frame(sensor->input);
+ 

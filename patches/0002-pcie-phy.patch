@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shubham Patil <theshubhamp@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:55:46 +0000
+Subject: [PATCH 02/20] phy: qcom: Add the MSM8994 PCIe PHY
+
+Bring up the PCIe SerDes and check the PHY ready indication before link
+training.
+
+Hardware reference: Google angler kernel, android-msm-angler-3.10-oreo-mr1.
+---
+diff --git a/drivers/phy/qualcomm/Kconfig b/drivers/phy/qualcomm/Kconfig
+index 44a8053..fc2a5a2 100644
+--- a/drivers/phy/qualcomm/Kconfig
++++ b/drivers/phy/qualcomm/Kconfig
+@@ -57,6 +57,16 @@ config PHY_QCOM_IPQ806X_SATA
+ 	depends on OF
+ 	select GENERIC_PHY
+ 
++config PHY_QCOM_MSM8994_PCIE
++	tristate "Qualcomm MSM8994 PCIe PHY"
++	depends on (ARCH_QCOM || COMPILE_TEST) && OF && COMMON_CLK
++	select GENERIC_PHY
++	help
++	  Enable the PCIe PHY on Qualcomm MSM8994 systems.
++	  The PHY supplies the PIPE clock for the root complex.
++	  On the Nexus 6P this link connects the Wi-Fi controller.
++	  The module is called phy-qcom-msm8994-pcie.
++
+ config PHY_QCOM_PCIE2
+ 	tristate "Qualcomm PCIe Gen2 PHY Driver"
+ 	depends on OF && COMMON_CLK && (ARCH_QCOM || COMPILE_TEST)
+diff --git a/drivers/phy/qualcomm/Makefile b/drivers/phy/qualcomm/Makefile
+index 4b5e664..533431c 100644
+--- a/drivers/phy/qualcomm/Makefile
++++ b/drivers/phy/qualcomm/Makefile
+@@ -11,6 +11,7 @@ phy-qcom-mipi-csi2-objs			+= phy-qcom-mipi-csi2-core.o \
+ 					   phy-qcom-mipi-csi2-3ph-dphy.o
+ obj-$(CONFIG_PHY_QCOM_MIPI_CSI2)	+= phy-qcom-mipi-csi2.o
+ 
++obj-$(CONFIG_PHY_QCOM_MSM8994_PCIE) += phy-qcom-msm8994-pcie.o
+ obj-$(CONFIG_PHY_QCOM_PCIE2)		+= phy-qcom-pcie2.o
+ 
+ obj-$(CONFIG_PHY_QCOM_QMP_COMBO)	+= phy-qcom-qmp-combo.o phy-qcom-qmp-usbc.o
+diff --git a/drivers/phy/qualcomm/phy-qcom-msm8994-pcie.c b/drivers/phy/qualcomm/phy-qcom-msm8994-pcie.c
+new file mode 100644
+index 0000000..0b4441f
+--- /dev/null
++++ b/drivers/phy/qualcomm/phy-qcom-msm8994-pcie.c
+@@ -0,0 +1,148 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* MSM8994 PCIe PHY. Register programming from Qualcomm's pci-msm.c,
++ * Copyright (c) 2014-2017, The Linux Foundation. All rights reserved.
++ * android-msm-angler-3.10-oreo-mr1, non-vbg-opt sequence.
++ */
++#include <linux/clk.h>
++#include <linux/module.h>
++#include <linux/iopoll.h>
++#include <linux/phy/phy.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++
++struct msm8994_pcie_phy {
++	void __iomem *base;
++	struct clk *pipe;
++	struct reset_control *reset;
++};
++
++static const struct { u16 offset; u8 val; } msm8994_sequence[] = {
++	{ 0x604, 0x03 }, /* PCIE_PHY_POWER_DOWN_CONTROL */
++	{ 0x048, 0x08 }, /* QSERDES_COM_SYSCLK_EN_SEL_TXBAND */
++	{ 0x0AC, 0x82 }, /* QSERDES_COM_DEC_START1 */
++	{ 0x10C, 0x03 }, /* QSERDES_COM_DEC_START2 */
++	{ 0x100, 0xD5 }, /* QSERDES_COM_DIV_FRAC_START1 */
++	{ 0x104, 0xAA }, /* QSERDES_COM_DIV_FRAC_START2 */
++	{ 0x108, 0x4D }, /* QSERDES_COM_DIV_FRAC_START3 */
++	{ 0x09C, 0x03 }, /* QSERDES_COM_PLLLOCK_CMP_EN */
++	{ 0x090, 0x06 }, /* QSERDES_COM_PLLLOCK_CMP1 */
++	{ 0x094, 0x1A }, /* QSERDES_COM_PLLLOCK_CMP2 */
++	{ 0x114, 0x7C }, /* QSERDES_COM_PLL_CRCTRL */
++	{ 0x034, 0x1F }, /* QSERDES_COM_PLL_CP_SETI */
++	{ 0x038, 0x12 }, /* QSERDES_COM_PLL_IP_SETP */
++	{ 0x03C, 0x0F }, /* QSERDES_COM_PLL_CP_SETP */
++	{ 0x024, 0x01 }, /* QSERDES_COM_PLL_IP_SETI */
++	{ 0x00C, 0x0F }, /* QSERDES_COM_IE_TRIM */
++	{ 0x010, 0x0F }, /* QSERDES_COM_IP_TRIM */
++	{ 0x014, 0x46 }, /* QSERDES_COM_PLL_CNTRL */
++	{ 0x400, 0xF4 }, /* QSERDES_RX_CDR_CONTROL1 */
++	{ 0x408, 0x2C }, /* QSERDES_RX_CDR_CONTROL_HALF */
++	{ 0x004, 0xE1 }, /* QSERDES_COM_PLL_VCOTAIL_EN */
++	{ 0x04C, 0x91 }, /* QSERDES_COM_RESETSM_CNTRL */
++	{ 0x050, 0x07 }, /* QSERDES_COM_RESETSM_CNTRL2 */
++	{ 0x0E0, 0x20 }, /* QSERDES_COM_RES_CODE_START_SEG1 */
++	{ 0x0E8, 0x77 }, /* QSERDES_COM_RES_CODE_CAL_CSR */
++	{ 0x0F0, 0x15 }, /* QSERDES_COM_RES_TRIM_CONTROL */
++	{ 0x268, 0x03 }, /* QSERDES_TX_RCV_DETECT_LVL */
++	{ 0x414, 0x09 }, /* QSERDES_RX_UCDR_FO_GAIN */
++	{ 0x418, 0x04 }, /* QSERDES_RX_UCDR_SO_GAIN */
++	{ 0x41C, 0x49 }, /* QSERDES_RX_UCDR_SO_SATURATION_AND_ENABLE */
++	{ 0x4A8, 0xFF }, /* QSERDES_RX_RX_EQ_GAIN1_LSB */
++	{ 0x4AC, 0x1F }, /* QSERDES_RX_RX_EQ_GAIN1_MSB */
++	{ 0x4B0, 0xFF }, /* QSERDES_RX_RX_EQ_GAIN2_LSB */
++	{ 0x4B4, 0x00 }, /* QSERDES_RX_RX_EQ_GAIN2_MSB */
++	{ 0x4BC, 0x1E }, /* QSERDES_RX_RX_EQU_ADAPTOR_CNTRL2 */
++	{ 0x4F0, 0x67 }, /* QSERDES_RX_RX_EQ_OFFSET_ADAPTOR_CNTRL1 */
++	{ 0x4F4, 0x80 }, /* QSERDES_RX_RX_OFFSET_ADAPTOR_CNTRL2 */
++	{ 0x4F8, 0x40 }, /* QSERDES_RX_SIGDET_ENABLES */
++	{ 0x500, 0xB0 }, /* QSERDES_RX_SIGDET_CNTRL */
++	{ 0x504, 0x06 }, /* QSERDES_RX_SIGDET_DEGLITCH_CNTRL */
++	{ 0x110, 0x10 }, /* QSERDES_COM_PLL_RXTXEPCLK_EN */
++	{ 0x648, 0x10 }, /* PCIE_PHY_ENDPOINT_REFCLK_DRIVE */
++	{ 0x650, 0xA3 }, /* PCIE_PHY_POWER_STATE_CONFIG1 */
++	{ 0x654, 0x4B }, /* PCIE_PHY_POWER_STATE_CONFIG2 */
++	{ 0x64C, 0x4D }, /* PCIE_PHY_RX_IDLE_DTCT_CNTRL */
++	{ 0x600, 0x00 }, /* PCIE_PHY_SW_RESET */
++	{ 0x608, 0x03 }, /* PCIE_PHY_START */
++};
++
++static int msm8994_power_on(struct phy *phy)
++{
++	struct msm8994_pcie_phy *p = phy_get_drvdata(phy);
++	int ret;
++	u32 val;
++
++	ret = reset_control_deassert(p->reset);
++	if (ret)
++		return ret;
++	for (int i = 0; i < ARRAY_SIZE(msm8994_sequence); i++)
++		writel(msm8994_sequence[i].val, p->base + msm8994_sequence[i].offset);
++	usleep_range(1000, 1500);
++	ret = clk_prepare_enable(p->pipe);
++	if (ret)
++		goto reset;
++	ret = readl_poll_timeout(p->base + 0x728, val, !(val & BIT(6)), 100, 100000);
++	if (!ret)
++		return 0;
++	dev_err(&phy->dev, "PCIe PHY not ready: %#x\n", val);
++	clk_disable_unprepare(p->pipe);
++reset:
++	reset_control_assert(p->reset);
++	return ret;
++}
++
++static int msm8994_power_off(struct phy *phy)
++{
++	struct msm8994_pcie_phy *p = phy_get_drvdata(phy);
++
++	writel(0, p->base + 0x604);
++	clk_disable_unprepare(p->pipe);
++	return reset_control_assert(p->reset);
++}
++
++static const struct phy_ops msm8994_ops = {
++	.power_on = msm8994_power_on,
++	.power_off = msm8994_power_off,
++	.owner = THIS_MODULE,
++};
++
++static int msm8994_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct msm8994_pcie_phy *p;
++	struct phy *phy;
++
++	p = devm_kzalloc_obj(dev, *p);
++	if (!p)
++		return -ENOMEM;
++	p->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(p->base))
++		return PTR_ERR(p->base);
++	p->pipe = devm_clk_get(dev, "pipe");
++	if (IS_ERR(p->pipe))
++		return PTR_ERR(p->pipe);
++	p->reset = devm_reset_control_array_get_exclusive(dev);
++	if (IS_ERR(p->reset))
++		return PTR_ERR(p->reset);
++	phy = devm_phy_create(dev, NULL, &msm8994_ops);
++	if (IS_ERR(phy))
++		return PTR_ERR(phy);
++	phy_set_drvdata(phy, p);
++	return PTR_ERR_OR_ZERO(devm_of_phy_provider_register(dev, of_phy_simple_xlate));
++}
++
++static const struct of_device_id msm8994_match[] = {
++	{ .compatible = "qcom,msm8994-pcie-phy" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, msm8994_match);
++
++
++static struct platform_driver msm8994_phy_driver = {
++	.probe = msm8994_probe,
++	.driver = { .name = "msm8994-pcie-phy", .of_match_table = msm8994_match },
++};
++module_platform_driver(msm8994_phy_driver);
++
++MODULE_DESCRIPTION("Qualcomm MSM8994 PCIe PHY");
++MODULE_LICENSE("GPL");

@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shubham Patil <theshubhamp@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:55:46 +0000
+Subject: [PATCH 17/20] arm64: dts: qcom: angler: Wire the touchscreen and reboot modes
+
+Describe touchscreen supplies and interrupts, reserve the crash log, and
+provide bootloader reboot selection.
+---
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts
+index bd77746..7122369 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts
++++ b/arch/arm64/boot/dts/qcom/msm8994-huawei-angler-rev-101.dts
+@@ -349,3 +349,89 @@
+ 	status = "okay";
+ 	mmc-hs400-1_8v;
+ };
++
++/ {
++	reserved-memory {
++		ramoops@1fe00000 {
++			compatible = "ramoops";
++			reg = <0 0x1fe00000 0 0x200000>;
++			record-size = <0x10000>;
++			console-size = <0x100000>;
++			pmsg-size = <0x80000>;
++			ftrace-size = <0x10000>;
++		};
++	};
++};
++
++&i2c2_default {
++	input-enable;
++};
++
++&blsp1_i2c2 {
++	/delete-property/ dmas;
++	/delete-property/ dma-names;
++	status = "okay";
++	touchscreen@70 {
++		compatible = "syna,rmi4-i2c";
++		pinctrl-names = "default";
++		pinctrl-0 = <&touch_default>;
++		reset-gpios = <&tlmm 96 GPIO_ACTIVE_LOW>;
++		syna,startup-delay-ms = <5>;
++		syna,reset-delay-ms = <200>;
++		reg = <0x70>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <77 IRQ_TYPE_LEVEL_LOW>;
++		vdd-supply = <&pm8994_l22>;
++		vio-supply = <&touch_vio>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++		rmi4-f01@1 {
++			reg = <1>;
++		};
++		rmi4-f12@12 {
++			reg = <0x12>;
++		};
++	};
++};
++
++&soc {
++	syscon@fe87f000 {
++		compatible = "syscon", "simple-mfd";
++		reg = <0xfe87f000 0x1000>;
++		reboot-mode {
++			compatible = "syscon-reboot-mode";
++			offset = <0x65c>;
++			mode-bootloader = <0x77665500>;
++			mode-normal = <0x77665501>;
++		};
++	};
++};
++
++&tlmm {
++	touch_default: touch-default-state {
++		irq-pins {
++			pins = "gpio77";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-pull-up;
++			input-enable;
++		};
++	};
++};
++
++/ {
++	touch_vio: regulator-touch-vio {
++		compatible = "regulator-fixed";
++		regulator-name = "touch-vio";
++		regulator-min-microvolt = <1850000>;
++		regulator-max-microvolt = <1850000>;
++		vin-supply = <&pm8994_l30>;
++		gpio = <&tlmm 38 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <200000>;
++	};
++};
++
++&pm8994_spmi_regulators {
++	status = "disabled";
++};

@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shubham Patil <theshubhamp@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:55:46 +0000
+Subject: [PATCH 10/20] iommu/qcom: Support MSM8994 short descriptors
+
+Program ARMv7 short descriptors and restore lost non-secure context
+banks when the graphics domain powers up.
+---
+diff --git a/drivers/iommu/arm/arm-smmu/qcom_iommu.c b/drivers/iommu/arm/arm-smmu/qcom_iommu.c
+index 96903cd..8a76745 100644
+--- a/drivers/iommu/arm/arm-smmu/qcom_iommu.c
++++ b/drivers/iommu/arm/arm-smmu/qcom_iommu.c
+@@ -213,6 +213,71 @@ static irqreturn_t qcom_iommu_fault(int irq, void *dev)
+ 	return IRQ_HANDLED;
+ }
+ 
++static void qcom_iommu_configure_bank(struct qcom_iommu_ctx *ctx,
++				      const struct io_pgtable_cfg *cfg)
++{
++	struct io_pgtable_cfg pgtbl_cfg = *cfg;
++	u32 reg;
++
++	/* Disable context bank before programming */
++	iommu_writel(ctx, ARM_SMMU_CB_SCTLR, 0);
++
++	/* Clear context bank fault address fault status registers */
++	iommu_writel(ctx, ARM_SMMU_CB_FAR, 0);
++	iommu_writel(ctx, ARM_SMMU_CB_FSR, ARM_SMMU_CB_FSR_FAULT);
++
++	if (of_device_is_compatible(ctx->dev->parent->of_node, "qcom,msm8994-iommu")) {
++		iommu_writel(ctx, ARM_SMMU_CB_TCR, cfg->arm_v7s_cfg.tcr);
++		iommu_writel(ctx, ARM_SMMU_CB_CONTEXTIDR, ctx->asid);
++		iommu_writel(ctx, ARM_SMMU_CB_TTBR0, cfg->arm_v7s_cfg.ttbr);
++		iommu_writel(ctx, ARM_SMMU_CB_TTBR1, 0);
++		iommu_writel(ctx, ARM_SMMU_CB_S1_MAIR0, cfg->arm_v7s_cfg.prrr);
++		iommu_writel(ctx, ARM_SMMU_CB_S1_MAIR1, cfg->arm_v7s_cfg.nmrr);
++	} else {
++		/* TTBRs */
++		iommu_writeq(ctx, ARM_SMMU_CB_TTBR0,
++				pgtbl_cfg.arm_lpae_s1_cfg.ttbr |
++				FIELD_PREP(ARM_SMMU_TTBRn_ASID, ctx->asid));
++		iommu_writeq(ctx, ARM_SMMU_CB_TTBR1, 0);
++
++		/* TCR */
++		iommu_writel(ctx, ARM_SMMU_CB_TCR2,
++				arm_smmu_lpae_tcr2(&pgtbl_cfg));
++		iommu_writel(ctx, ARM_SMMU_CB_TCR,
++			     arm_smmu_lpae_tcr(&pgtbl_cfg) | ARM_SMMU_TCR_EAE);
++
++		/* MAIRs (stage-1 only) */
++		iommu_writel(ctx, ARM_SMMU_CB_S1_MAIR0,
++				pgtbl_cfg.arm_lpae_s1_cfg.mair);
++		iommu_writel(ctx, ARM_SMMU_CB_S1_MAIR1,
++				pgtbl_cfg.arm_lpae_s1_cfg.mair >> 32);
++
++	}
++	/* MSM8994: route cacheable requests through the L2 slave port
++	 * for all three shareability types (BPRCOSH, BPRCISH, BPRCNSH).
++	 */
++	if (of_device_is_compatible(ctx->dev->parent->of_node, "qcom,msm8994-iommu")) {
++		reg = iommu_readl(ctx, ARM_SMMU_CB_ACTLR);
++		iommu_writel(ctx, ARM_SMMU_CB_ACTLR, reg | GENMASK(30, 28));
++		iommu_writel(ctx, ARM_SMMU_CB_S1_TLBIASID, ctx->asid);
++	}
++
++	/* SCTLR */
++	reg = ARM_SMMU_SCTLR_CFIE | ARM_SMMU_SCTLR_CFRE |
++	      ARM_SMMU_SCTLR_AFE | ARM_SMMU_SCTLR_TRE |
++	      ARM_SMMU_SCTLR_M | ARM_SMMU_SCTLR_S1_ASIDPNE |
++	      ARM_SMMU_SCTLR_CFCFG;
++
++	if (IS_ENABLED(CONFIG_CPU_BIG_ENDIAN))
++		reg |= ARM_SMMU_SCTLR_E;
++
++	/* Use the ARMv7 short descriptor AP[2:0] permission model. */
++	if (of_device_is_compatible(ctx->dev->parent->of_node, "qcom,msm8994-iommu"))
++		reg &= ~ARM_SMMU_SCTLR_AFE;
++	iommu_writel(ctx, ARM_SMMU_CB_SCTLR, reg);
++
++}
++
+ static int qcom_iommu_init_domain(struct iommu_domain *domain,
+ 				  struct qcom_iommu_dev *qcom_iommu,
+ 				  struct device *dev)
+@@ -222,7 +287,6 @@ static int qcom_iommu_init_domain(struct iommu_domain *domain,
+ 	struct io_pgtable_ops *pgtbl_ops;
+ 	struct io_pgtable_cfg pgtbl_cfg;
+ 	int i, ret = 0;
+-	u32 reg;
+ 
+ 	mutex_lock(&qcom_domain->init_mutex);
+ 	if (qcom_domain->iommu)
+@@ -239,7 +303,12 @@ static int qcom_iommu_init_domain(struct iommu_domain *domain,
+ 	qcom_domain->iommu = qcom_iommu;
+ 	qcom_domain->fwspec = fwspec;
+ 
+-	pgtbl_ops = alloc_io_pgtable_ops(ARM_32_LPAE_S1, &pgtbl_cfg, qcom_domain);
++	if (of_device_is_compatible(qcom_iommu->dev->of_node, "qcom,msm8994-iommu")) {
++		pgtbl_cfg.oas = 32;
++		pgtbl_ops = alloc_io_pgtable_ops(ARM_V7S, &pgtbl_cfg, qcom_domain);
++	} else {
++		pgtbl_ops = alloc_io_pgtable_ops(ARM_32_LPAE_S1, &pgtbl_cfg, qcom_domain);
++	}
+ 	if (!pgtbl_ops) {
+ 		dev_err(qcom_iommu->dev, "failed to allocate pagetable ops\n");
+ 		ret = -ENOMEM;
+@@ -267,42 +336,7 @@ static int qcom_iommu_init_domain(struct iommu_domain *domain,
+ 			continue;
+ 		}
+ 
+-		/* Disable context bank before programming */
+-		iommu_writel(ctx, ARM_SMMU_CB_SCTLR, 0);
+-
+-		/* Clear context bank fault address fault status registers */
+-		iommu_writel(ctx, ARM_SMMU_CB_FAR, 0);
+-		iommu_writel(ctx, ARM_SMMU_CB_FSR, ARM_SMMU_CB_FSR_FAULT);
+-
+-		/* TTBRs */
+-		iommu_writeq(ctx, ARM_SMMU_CB_TTBR0,
+-				pgtbl_cfg.arm_lpae_s1_cfg.ttbr |
+-				FIELD_PREP(ARM_SMMU_TTBRn_ASID, ctx->asid));
+-		iommu_writeq(ctx, ARM_SMMU_CB_TTBR1, 0);
+-
+-		/* TCR */
+-		iommu_writel(ctx, ARM_SMMU_CB_TCR2,
+-				arm_smmu_lpae_tcr2(&pgtbl_cfg));
+-		iommu_writel(ctx, ARM_SMMU_CB_TCR,
+-			     arm_smmu_lpae_tcr(&pgtbl_cfg) | ARM_SMMU_TCR_EAE);
+-
+-		/* MAIRs (stage-1 only) */
+-		iommu_writel(ctx, ARM_SMMU_CB_S1_MAIR0,
+-				pgtbl_cfg.arm_lpae_s1_cfg.mair);
+-		iommu_writel(ctx, ARM_SMMU_CB_S1_MAIR1,
+-				pgtbl_cfg.arm_lpae_s1_cfg.mair >> 32);
+-
+-		/* SCTLR */
+-		reg = ARM_SMMU_SCTLR_CFIE | ARM_SMMU_SCTLR_CFRE |
+-		      ARM_SMMU_SCTLR_AFE | ARM_SMMU_SCTLR_TRE |
+-		      ARM_SMMU_SCTLR_M | ARM_SMMU_SCTLR_S1_ASIDPNE |
+-		      ARM_SMMU_SCTLR_CFCFG;
+-
+-		if (IS_ENABLED(CONFIG_CPU_BIG_ENDIAN))
+-			reg |= ARM_SMMU_SCTLR_E;
+-
+-		iommu_writel(ctx, ARM_SMMU_CB_SCTLR, reg);
+-
++		qcom_iommu_configure_bank(ctx, &pgtbl_cfg);
+ 		ctx->domain = domain;
+ 	}
+ 
+@@ -828,7 +862,8 @@ static int qcom_iommu_device_probe(struct platform_device *pdev)
+ 		return -ENODEV;
+ 	}
+ 
+-	if (qcom_iommu_has_secure_context(qcom_iommu)) {
++	if (qcom_iommu_has_secure_context(qcom_iommu) ||
++	    of_device_is_compatible(dev->of_node, "qcom,msm8994-iommu")) {
+ 		ret = qcom_iommu_sec_ptbl_init(dev);
+ 		if (ret) {
+ 			dev_err(dev, "cannot init secure pg table(%d)\n", ret);
+@@ -898,8 +933,33 @@ static int __maybe_unused qcom_iommu_resume(struct device *dev)
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	if (dev->pm_domain)
+-		return qcom_scm_restore_sec_cfg(qcom_iommu->sec_id, 0);
++	if (dev->pm_domain) {
++		unsigned int i;
++
++		ret = qcom_scm_restore_sec_cfg(qcom_iommu->sec_id, 0);
++		if (ret) {
++			clk_bulk_disable_unprepare(CLK_NUM, qcom_iommu->clks);
++			return ret;
++		}
++		if (of_device_is_compatible(dev->of_node, "qcom,msm8994-iommu")) {
++			for (i = 0; i <= qcom_iommu->max_asid; i++) {
++				struct qcom_iommu_ctx *ctx = qcom_iommu->ctxs[i];
++				struct io_pgtable_ops *ops;
++				struct io_pgtable *table;
++
++				if (!ctx || !ctx->domain || ctx->secured_ctx)
++					continue;
++
++				ops = to_qcom_iommu_domain(ctx->domain)->pgtbl_ops;
++				if (!ops || (iommu_readl(ctx, ARM_SMMU_CB_SCTLR) &
++					     ARM_SMMU_SCTLR_M))
++					continue;
++
++				table = io_pgtable_ops_to_pgtable(ops);
++				qcom_iommu_configure_bank(ctx, &table->cfg);
++			}
++		}
++	}
+ 
+ 	return ret;
+ }

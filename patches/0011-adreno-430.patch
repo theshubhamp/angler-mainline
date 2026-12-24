@@ -1,0 +1,21 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shubham Patil <theshubhamp@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:55:46 +0000
+Subject: [PATCH 11/20] drm/msm/adreno: Recognize Adreno 430 revision 1
+
+Match the GPU revision in the Nexus 6P to the existing A430 firmware and
+operations.
+---
+diff --git a/drivers/gpu/drm/msm/adreno/a4xx_catalog.c b/drivers/gpu/drm/msm/adreno/a4xx_catalog.c
+index 9192586..f0e08c1 100644
+--- a/drivers/gpu/drm/msm/adreno/a4xx_catalog.c
++++ b/drivers/gpu/drm/msm/adreno/a4xx_catalog.c
+@@ -33,7 +33,7 @@ static const struct adreno_info a4xx_gpus[] = {
+ 		.inactive_period = DRM_MSM_INACTIVE_PERIOD,
+ 		.funcs = &a4xx_gpu_funcs,
+ 	}, {
+-		.chip_ids = ADRENO_CHIP_IDS(0x04030002),
++		.chip_ids = ADRENO_CHIP_IDS(0x04030001, 0x04030002),
+ 		.family = ADRENO_4XX,
+ 		.revn  = 430,
+ 		.fw = {
